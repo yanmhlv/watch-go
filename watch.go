@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/consul/api"
 	"github.com/hashicorp/consul/api/watch"
+	"github.com/hashicorp/go-hclog"
 	"go.uber.org/zap"
 )
 
@@ -41,13 +42,19 @@ func (w *logger) Write(data []byte) (int, error) {
 }
 
 func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*ConsulWatcher, error) {
-	plan, err := watch.Parse(map[string]interface{}{
+	params := map[string]interface{}{
 		"type":        "service",
 		"service":     name,
 		"datacenter":  dc,
-		"tag":         tag,
 		"passingonly": true,
-	})
+	}
+	// An empty tag must be omitted: Consul would treat it as a filter that
+	// matches no service.
+	if tag != "" {
+		params["tag"] = tag
+	}
+
+	plan, err := watch.Parse(params)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +63,7 @@ func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*Consu
 		logger:     log,
 		consulAddr: consulAddr,
 		plan:       plan,
-		ch:         make(chan []Address),
+		ch:         make(chan []Address, 1),
 	}
 	w.plan.LogOutput = &logger{log.With(zap.String("module", "consul_watcher"))}
 	w.plan.Handler = func(i uint64, data interface{}) {
@@ -69,22 +76,61 @@ func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*Consu
 
 			addrs = append(addrs, net.JoinHostPort(host, strconv.Itoa(srv.Service.Port)))
 		}
-		w.ch <- addrs
+		w.publish(addrs)
 	}
 
 	return w, nil
 }
 
+// publish replaces an unread update with the given one, so that a slow reader
+// always gets the latest addresses. It never blocks, because the plan's
+// goroutine is the only sender.
+func (w *ConsulWatcher) publish(addrs []Address) {
+	select {
+	case <-w.ch:
+	default:
+	}
+	w.ch <- addrs
+}
+
+// Watch starts watching on the first call and returns the channel of address
+// updates. Every call returns the same channel. It is closed after Stop, or
+// right away if the Consul client can't be created, in which case every call
+// returns the error.
 func (w *ConsulWatcher) Watch() (<-chan []Address, error) {
 	w.once.Do(func() {
+		log := hclog.New(&hclog.LoggerOptions{Name: "watch", Output: w.plan.LogOutput})
+
+		client, err := w.newClient(log)
+		if err != nil {
+			w.err = err
+			w.logger.Error("creating consul client error", zap.String("consul_address", w.consulAddr), zap.Error(err))
+			close(w.ch)
+			return
+		}
+
 		go func() {
-			defer func() { close(w.ch) }()
-			if err := w.plan.Run(w.consulAddr); err != nil {
-				w.err = err
-				w.logger.Error("running watch plan error", zap.String("consul_address", w.consulAddr), zap.Error(w.err))
+			defer close(w.ch)
+			if err := w.plan.RunWithClientAndHclog(client, log); err != nil {
+				w.logger.Error("running watch plan error", zap.String("consul_address", w.consulAddr), zap.Error(err))
 			}
 		}()
 	})
 
 	return w.ch, w.err
+}
+
+// Stop stops watching and cancels the request in flight, after which the
+// channel returned by Watch is closed. An update that was not read yet can
+// still be received before that. A stopped watcher can't be restarted. Stop is
+// safe to call several times and from any goroutine.
+func (w *ConsulWatcher) Stop() {
+	w.plan.Stop()
+}
+
+func (w *ConsulWatcher) newClient(log hclog.Logger) (*api.Client, error) {
+	conf := api.DefaultConfigWithLogger(log)
+	conf.Address = w.consulAddr
+	conf.Datacenter = w.plan.Datacenter
+	return api.NewClient(conf)
 }
