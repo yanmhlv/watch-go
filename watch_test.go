@@ -4,54 +4,176 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
+	"net/url"
 	"slices"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/hashicorp/consul/api"
 	"go.uber.org/zap"
 )
 
-const timeout = 5 * time.Second
+func TestTagQuery(t *testing.T) {
+	for _, tc := range []struct {
+		tag  string
+		want []string
+	}{
+		{tag: "", want: nil},
+		{tag: "a", want: []string{"a"}},
+	} {
+		t.Run("tag="+tc.tag, func(t *testing.T) {
+			consul := newFakeConsul(t)
+			startWatch(t, newWatcher(t, consul.URL, tc.tag))
 
-// fakeConsul answers the first n health queries at once, with the query's
-// number as the index and the service port, and blocks the later ones.
-type fakeConsul struct {
-	*httptest.Server
-	blocked chan struct{} // closed once a query blocks
-	done    chan struct{} // closed once a blocked query is canceled
-
-	mu      sync.Mutex
-	count   int
-	queries []map[string][]string
+			query := receive(t, consul.queries)
+			if got := query["tag"]; !slices.Equal(got, tc.want) {
+				t.Errorf("tag parameter = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
-func newFakeConsul(t *testing.T, n int) *fakeConsul {
+func TestOnlyChangedAddressesAreSent(t *testing.T) {
+	consul := newFakeConsul(t)
+	ch := startWatch(t, newWatcher(t, consul.URL, ""))
+	receive(t, consul.queries)
+
+	for i, tc := range []struct {
+		hosts      []string
+		wantUpdate bool
+		want       []Address
+	}{
+		{hosts: nil, wantUpdate: true},
+		{hosts: nil},
+		{hosts: []string{"b", "a", "b"}, wantUpdate: true, want: []Address{"a:80", "b:80"}},
+		{hosts: []string{"a", "b"}},
+		{hosts: []string{"b", "a"}},
+		{hosts: []string{"a"}, wantUpdate: true, want: []Address{"a:80"}},
+		{hosts: nil, wantUpdate: true},
+	} {
+		consul.respond(t, tc.hosts...)
+
+		select {
+		case got := <-ch:
+			if !tc.wantUpdate {
+				t.Errorf("step %d: unexpected update %v", i, got)
+			} else if !slices.Equal(got, tc.want) {
+				t.Errorf("step %d: addresses = %v, want %v", i, got, tc.want)
+			}
+			if len(got) > 0 {
+				got[0] = "modified by the reader"
+			}
+		default:
+			if tc.wantUpdate {
+				t.Errorf("step %d: no update, want %v", i, tc.want)
+			}
+		}
+	}
+}
+
+func TestSlowReaderGetsLatest(t *testing.T) {
+	consul := newFakeConsul(t)
+	ch := startWatch(t, newWatcher(t, consul.URL, ""))
+	receive(t, consul.queries)
+
+	for _, host := range []string{"a", "b", "c"} {
+		consul.respond(t, host)
+	}
+
+	want := []Address{"c:80"}
+	if got := receive(t, ch); !slices.Equal(got, want) {
+		t.Errorf("addresses = %v, want %v", got, want)
+	}
+}
+
+func TestStop(t *testing.T) {
+	consul := newFakeConsul(t)
+	w := newWatcher(t, consul.URL, "")
+	ch := startWatch(t, w)
+	receive(t, consul.queries)
+	consul.respond(t, "a")
+
+	w.Stop()
+	w.Stop()
+
+	receive(t, consul.canceled)
+	want := []Address{"a:80"}
+	if got := receive(t, ch); !slices.Equal(got, want) {
+		t.Errorf("unread update = %v, want %v", got, want)
+	}
+	expectClosed(t, ch)
+}
+
+func TestStopBeforeWatch(t *testing.T) {
+	w := newWatcher(t, "127.0.0.1:0", "")
+	w.Stop()
+	expectClosed(t, startWatch(t, w))
+}
+
+func TestInvalidAddress(t *testing.T) {
+	if _, err := NewConsulWatcher(zap.NewNop(), "ftp://127.0.0.1:1", "svc", "", ""); err == nil {
+		t.Error("no error for an unsupported scheme")
+	}
+}
+
+func TestNilLogger(t *testing.T) {
+	if _, err := NewConsulWatcher(nil, "127.0.0.1:0", "svc", "", ""); err != nil {
+		t.Error(err)
+	}
+}
+
+// fakeConsul reports every health query to queries and holds it until the test
+// calls respond or the client cancels it.
+type fakeConsul struct {
+	*httptest.Server
+	queries   chan url.Values
+	responses chan []string
+	canceled  chan struct{}
+}
+
+func newFakeConsul(t *testing.T) *fakeConsul {
 	t.Helper()
 
-	f := &fakeConsul{blocked: make(chan struct{}), done: make(chan struct{})}
+	f := &fakeConsul{
+		queries:   make(chan url.Values),
+		responses: make(chan []string),
+		canceled:  make(chan struct{}, 1),
+	}
+	var index atomic.Int64
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		f.count++
-		i := f.count
-		f.queries = append(f.queries, r.URL.Query())
-		f.mu.Unlock()
-
-		if i > n {
-			if i == n+1 {
-				close(f.blocked)
-				defer close(f.done)
-			}
-			<-r.Context().Done()
+		select {
+		case f.queries <- r.URL.Query():
+		case <-r.Context().Done():
 			return
 		}
-		w.Header().Set("X-Consul-Index", fmt.Sprint(i))
-		fmt.Fprintf(w, `[{"Node":{"Address":"10.0.0.1"},"Service":{"Port":%d}}]`, i)
+
+		select {
+		case hosts := <-f.responses:
+			i := index.Add(1)
+			var entries []string
+			for _, host := range hosts {
+				// The check output makes every response different.
+				entries = append(entries, fmt.Sprintf(
+					`{"Node":{"Address":%q},"Service":{"Port":80},"Checks":[{"Output":"%d"}]}`, host, i))
+			}
+			w.Header().Set("X-Consul-Index", fmt.Sprint(i))
+			fmt.Fprintf(w, "[%s]", strings.Join(entries, ","))
+		case <-r.Context().Done():
+			f.canceled <- struct{}{}
+		}
 	}))
 	t.Cleanup(f.Close)
 	return f
+}
+
+// respond answers the held query and waits for the next one, which the watcher
+// sends only after it has handled the response.
+func (f *fakeConsul) respond(t *testing.T, hosts ...string) {
+	t.Helper()
+
+	f.responses <- hosts
+	receive(t, f.queries)
 }
 
 func newWatcher(t *testing.T, addr, tag string) *ConsulWatcher {
@@ -65,174 +187,40 @@ func newWatcher(t *testing.T, addr, tag string) *ConsulWatcher {
 	return w
 }
 
-func wait(t *testing.T, ch <-chan struct{}, what string) {
+func startWatch(t *testing.T, w *ConsulWatcher) <-chan []Address {
+	t.Helper()
+
+	ch, err := w.Watch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ch
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 
 	select {
-	case <-ch:
-	case <-time.After(timeout):
-		t.Fatalf("timed out waiting for %s", what)
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatal("the channel is closed")
+		}
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a value")
 	}
+	panic("unreachable")
 }
 
-func receive(t *testing.T, ch <-chan []Address) ([]Address, bool) {
+func expectClosed(t *testing.T, ch <-chan []Address) {
 	t.Helper()
 
 	select {
 	case addrs, ok := <-ch:
-		return addrs, ok
-	case <-time.After(timeout):
-		t.Fatal("timed out waiting for the watch channel")
-		return nil, false
-	}
-}
-
-func TestTagQuery(t *testing.T) {
-	for _, tc := range []struct {
-		tag  string
-		want []string
-	}{
-		{tag: "", want: nil},
-		{tag: "a", want: []string{"a"}},
-	} {
-		t.Run("tag="+tc.tag, func(t *testing.T) {
-			consul := newFakeConsul(t, 1)
-			ch, err := newWatcher(t, consul.URL, tc.tag).Watch()
-			if err != nil {
-				t.Fatal(err)
-			}
-			receive(t, ch)
-
-			consul.mu.Lock()
-			defer consul.mu.Unlock()
-			if got := consul.queries[0]["tag"]; !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("tag parameter = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestSlowReaderGetsLatest(t *testing.T) {
-	consul := newFakeConsul(t, 5)
-	ch, err := newWatcher(t, consul.URL, "").Watch()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// The sixth query is sent only after the fifth update was handled.
-	wait(t, consul.blocked, "all updates")
-
-	want := []Address{"10.0.0.1:5"}
-	if got, _ := receive(t, ch); !reflect.DeepEqual(got, want) {
-		t.Errorf("addresses = %v, want %v", got, want)
-	}
-}
-
-func TestStop(t *testing.T) {
-	consul := newFakeConsul(t, 2)
-	w := newWatcher(t, consul.URL, "")
-	ch, err := w.Watch()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wait(t, consul.blocked, "a blocking query")
-
-	w.Stop()
-	w.Stop()
-
-	wait(t, consul.done, "the query to be canceled")
-	if _, ok := receive(t, ch); !ok {
-		t.Error("the unread update was lost")
-	}
-	if addrs, ok := receive(t, ch); ok {
-		t.Errorf("got %v after Stop, want a closed channel", addrs)
-	}
-}
-
-func TestStopBeforeWatch(t *testing.T) {
-	w := newWatcher(t, "127.0.0.1:0", "")
-	w.Stop()
-
-	ch, err := w.Watch()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if addrs, ok := receive(t, ch); ok {
-		t.Errorf("got %v, want a closed channel", addrs)
-	}
-}
-
-func TestWatchReturnsClientError(t *testing.T) {
-	w := newWatcher(t, "ftp://127.0.0.1:1", "")
-
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ch, err := w.Watch()
-			if err == nil {
-				t.Error("Watch returned no error for an unsupported scheme")
-			}
-			if _, ok := <-ch; ok {
-				t.Error("the channel is not closed")
-			}
-		}()
-	}
-	wg.Wait()
-}
-
-func TestNilLogger(t *testing.T) {
-	w, err := NewConsulWatcher(nil, "ftp://127.0.0.1:1", "svc", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Watch(); err == nil { // logs the error
-		t.Error("Watch returned no error for an unsupported scheme")
-	}
-}
-
-func TestUnchangedAddressesAreNotRepeated(t *testing.T) {
-	entries := func(addrs ...string) []*api.ServiceEntry {
-		var res []*api.ServiceEntry
-		for _, addr := range addrs {
-			res = append(res, &api.ServiceEntry{
-				Node:    &api.Node{},
-				Service: &api.AgentService{Address: addr, Port: 80},
-			})
+		if ok {
+			t.Errorf("got %v, want a closed channel", addrs)
 		}
-		return res
-	}
-	w := newWatcher(t, "127.0.0.1:0", "")
-
-	for i, tc := range []struct {
-		addrs []string
-		want  []Address // nil if no update is expected
-	}{
-		{addrs: nil, want: []Address{}},
-		{addrs: nil},
-		{addrs: []string{"b", "a", "b"}, want: []Address{"a:80", "b:80"}},
-		{addrs: []string{"a", "b"}},
-		{addrs: []string{"b", "a"}},
-		{addrs: []string{"a"}, want: []Address{"a:80"}},
-		{addrs: nil, want: []Address{}},
-	} {
-		w.plan.Handler(uint64(i), entries(tc.addrs...))
-
-		select {
-		case got := <-w.ch:
-			if tc.want == nil {
-				t.Errorf("step %d: unexpected update %v", i, got)
-			} else if !slices.Equal(got, tc.want) {
-				t.Errorf("step %d: addresses = %v, want %v", i, got, tc.want)
-			}
-			if len(got) > 0 {
-				got[0] = "modified by the reader"
-			}
-		default:
-			if tc.want != nil {
-				t.Errorf("step %d: no update, want %v", i, tc.want)
-			}
-		}
+	case <-time.After(5 * time.Second):
+		t.Error("timed out waiting for the channel to close")
 	}
 }
