@@ -2,68 +2,46 @@
 package watch
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"iter"
 	"net"
 	"slices"
 	"strconv"
-	"sync"
+	"time"
 
 	"github.com/hashicorp/consul/api"
-	"github.com/hashicorp/consul/api/watch"
-	"github.com/hashicorp/go-hclog"
-	"go.uber.org/zap"
+)
+
+// The delay before a failed query is repeated doubles after each failure.
+const (
+	minRetryDelay = time.Second
+	maxRetryDelay = 30 * time.Second
 )
 
 type (
 	// Address is a "host:port" pair.
 	Address = string
 
-	Watcher interface {
-		Watch() (<-chan []Address, error)
-	}
-
-	// ConsulWatcher watches the passing instances of a service in Consul.
+	// ConsulWatcher watches the passing instances of a service in Consul. It is
+	// safe for concurrent use.
 	ConsulWatcher struct {
-		logger     *zap.Logger
-		client     *api.Client
-		plan       *watch.Plan
-		consulAddr Address
-
-		once sync.Once
-		ch   chan []Address
+		health  *api.Health
+		service string
+		tag     string
 	}
 )
 
-var _ Watcher = (*ConsulWatcher)(nil)
-
 // NewConsulWatcher returns an error if the parameters are invalid. It doesn't
-// connect to Consul. An empty tag means any tag. A nil log disables logging.
-func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*ConsulWatcher, error) {
-	if log == nil {
-		log = zap.NewNop()
+// connect to Consul. An empty dc means the agent's datacenter, an empty tag
+// means any tag.
+func NewConsulWatcher(consulAddr, service, dc, tag string) (*ConsulWatcher, error) {
+	if service == "" {
+		return nil, errors.New("create consul watcher: empty service name")
 	}
 
-	params := map[string]any{
-		"type":        "service",
-		"service":     name,
-		"datacenter":  dc,
-		"passingonly": true,
-	}
-	// An empty tag must be omitted: Consul would treat it as a filter that
-	// matches no service.
-	if tag != "" {
-		params["tag"] = tag
-	}
-	plan, err := watch.Parse(params)
-	if err != nil {
-		return nil, err
-	}
-	plan.Logger = hclog.New(&hclog.LoggerOptions{
-		Name:   "watch",
-		Output: &logWriter{log.With(zap.String("module", "consul_watcher"))},
-	})
-
-	conf := api.DefaultConfigWithLogger(plan.Logger)
+	conf := api.DefaultConfig()
 	conf.Address = consulAddr
 	conf.Datacenter = dc
 	client, err := api.NewClient(conf)
@@ -71,67 +49,83 @@ func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*Consu
 		return nil, fmt.Errorf("create consul client for %q: %w", consulAddr, err)
 	}
 
-	w := &ConsulWatcher{
-		logger:     log,
-		client:     client,
-		plan:       plan,
-		consulAddr: consulAddr,
-		ch:         make(chan []Address, 1),
-	}
-
-	// Both are used only by the plan's goroutine.
-	var last []Address
-	published := false
-	plan.Handler = func(_ uint64, data any) {
-		addrs := addresses(data.([]*api.ServiceEntry))
-
-		// Consul also reports changes that don't affect the addresses, such as
-		// a new health check output. The first result is always published, even
-		// if it is empty.
-		if published && slices.Equal(addrs, last) {
-			return
-		}
-		// The reader owns the published slice and may modify it.
-		last, published = slices.Clone(addrs), true
-		w.publish(addrs)
-	}
-
-	return w, nil
+	return &ConsulWatcher{health: client.Health(), service: service, tag: tag}, nil
 }
 
-// Watch starts watching on the first call and returns the channel of address
-// updates. The addresses are sorted and unique, and an update is sent only when
-// they change. A slow reader gets only the latest update. Every call returns the
-// same channel, which is closed after Stop. The error is always nil.
-func (w *ConsulWatcher) Watch() (<-chan []Address, error) {
-	w.once.Do(func() {
-		go func() {
-			defer close(w.ch)
-			if err := w.plan.RunWithClientAndHclog(w.client, w.plan.Logger); err != nil {
-				w.logger.Error("running watch plan error", zap.String("consul_address", w.consulAddr), zap.Error(err))
+// Watch returns the service's addresses, sorted and unique, and then again each
+// time they change:
+//
+//	for addrs, err := range watcher.Watch(ctx) {
+//		if err != nil {
+//			log.Print(err)
+//			continue
+//		}
+//		update(addrs)
+//	}
+//
+// The loop blocks between changes. It ends when ctx is done, without reporting
+// that as an error. Changes made while the loop body runs are merged into the
+// next result.
+//
+// A failed query is reported as an error, with no addresses. Continuing the loop
+// repeats the query after a delay, breaking out of it gives up. The first
+// addresses after an error are reported even if they haven't changed.
+//
+// Every range over the result is an independent watch.
+func (w *ConsulWatcher) Watch(ctx context.Context) iter.Seq2[[]Address, error] {
+	return func(yield func([]Address, error) bool) {
+		var (
+			index      uint64 // zero makes the query return at once
+			last       []Address
+			reported   bool // whether last is what the caller has seen
+			retryDelay = minRetryDelay
+		)
+		for {
+			addrs, newIndex, err := w.query(ctx, index)
+			if ctx.Err() != nil {
+				return
 			}
-		}()
-	})
 
-	return w.ch, nil
-}
+			if err != nil {
+				if !yield(nil, err) || !sleep(ctx, retryDelay) {
+					return
+				}
+				index, reported = 0, false
+				retryDelay = min(retryDelay*2, maxRetryDelay)
+				continue
+			}
+			retryDelay = minRetryDelay
 
-// Stop stops watching and cancels the request in flight, after which the
-// channel returned by Watch is closed. An update that was not read yet can
-// still be received before that. A stopped watcher can't be restarted. Stop is
-// safe to call several times and from any goroutine.
-func (w *ConsulWatcher) Stop() {
-	w.plan.Stop()
-}
+			// The index goes backwards when Consul's state is restored. Waiting
+			// for the old one would miss changes.
+			if newIndex < index {
+				newIndex = 0
+			}
+			index = newIndex
 
-// publish replaces an unread update with the given one. It never blocks,
-// because the plan's goroutine is the only sender.
-func (w *ConsulWatcher) publish(addrs []Address) {
-	select {
-	case <-w.ch:
-	default:
+			// Consul also reports changes that don't affect the addresses, such
+			// as a new health check output.
+			if reported && slices.Equal(addrs, last) {
+				continue
+			}
+			// The caller owns the slice it gets and may modify it.
+			last, reported = slices.Clone(addrs), true
+			if !yield(addrs, nil) {
+				return
+			}
+		}
 	}
-	w.ch <- addrs
+}
+
+// query returns the current addresses and their index. It blocks while Consul's
+// index equals the given one, up to Consul's own time limit.
+func (w *ConsulWatcher) query(ctx context.Context, index uint64) ([]Address, uint64, error) {
+	opts := (&api.QueryOptions{WaitIndex: index}).WithContext(ctx)
+	entries, meta, err := w.health.Service(w.service, w.tag, true, opts)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query consul for service %q: %w", w.service, err)
+	}
+	return addresses(entries), meta.LastIndex, nil
 }
 
 func addresses(entries []*api.ServiceEntry) []Address {
@@ -148,12 +142,12 @@ func addresses(entries []*api.ServiceEntry) []Address {
 	return slices.Compact(addrs)
 }
 
-// logWriter passes the output of Consul's logger to zap.
-type logWriter struct {
-	logger *zap.Logger
-}
-
-func (w *logWriter) Write(data []byte) (int, error) {
-	w.logger.Warn(string(data))
-	return len(data), nil
+// sleep returns false if ctx is done before the delay has passed.
+func sleep(ctx context.Context, delay time.Duration) bool {
+	select {
+	case <-time.After(delay):
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
