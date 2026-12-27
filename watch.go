@@ -2,6 +2,7 @@ package watch
 
 import (
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -41,7 +42,13 @@ func (w *logger) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+// NewConsulWatcher creates a watcher of the passing instances of a service.
+// An empty tag means any tag. A nil log disables logging.
 func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*ConsulWatcher, error) {
+	if log == nil {
+		log = zap.NewNop()
+	}
+
 	params := map[string]interface{}{
 		"type":        "service",
 		"service":     name,
@@ -66,6 +73,10 @@ func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*Consu
 		ch:         make(chan []Address, 1),
 	}
 	w.plan.LogOutput = &logger{log.With(zap.String("module", "consul_watcher"))}
+
+	// Both are used only by the plan's goroutine.
+	var last []Address
+	published := false
 	w.plan.Handler = func(i uint64, data interface{}) {
 		var addrs []Address
 		for _, srv := range data.([]*api.ServiceEntry) {
@@ -76,6 +87,17 @@ func NewConsulWatcher(log *zap.Logger, consulAddr, name, dc, tag string) (*Consu
 
 			addrs = append(addrs, net.JoinHostPort(host, strconv.Itoa(srv.Service.Port)))
 		}
+		slices.Sort(addrs)
+		addrs = slices.Compact(addrs)
+
+		// Consul also reports changes that don't affect the addresses, such as
+		// a new health check output. The first result is always published, even
+		// if it is empty.
+		if published && slices.Equal(addrs, last) {
+			return
+		}
+		// The reader owns the published slice and may modify it.
+		last, published = slices.Clone(addrs), true
 		w.publish(addrs)
 	}
 
@@ -94,7 +116,8 @@ func (w *ConsulWatcher) publish(addrs []Address) {
 }
 
 // Watch starts watching on the first call and returns the channel of address
-// updates. Every call returns the same channel. It is closed after Stop, or
+// updates. The addresses are sorted and unique, and an update is sent only when
+// they change. Every call returns the same channel. It is closed after Stop, or
 // right away if the Consul client can't be created, in which case every call
 // returns the error.
 func (w *ConsulWatcher) Watch() (<-chan []Address, error) {

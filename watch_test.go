@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/consul/api"
 	"go.uber.org/zap"
 )
 
@@ -178,4 +180,59 @@ func TestWatchReturnsClientError(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestNilLogger(t *testing.T) {
+	w, err := NewConsulWatcher(nil, "ftp://127.0.0.1:1", "svc", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Watch(); err == nil { // logs the error
+		t.Error("Watch returned no error for an unsupported scheme")
+	}
+}
+
+func TestUnchangedAddressesAreNotRepeated(t *testing.T) {
+	entries := func(addrs ...string) []*api.ServiceEntry {
+		var res []*api.ServiceEntry
+		for _, addr := range addrs {
+			res = append(res, &api.ServiceEntry{
+				Node:    &api.Node{},
+				Service: &api.AgentService{Address: addr, Port: 80},
+			})
+		}
+		return res
+	}
+	w := newWatcher(t, "127.0.0.1:0", "")
+
+	for i, tc := range []struct {
+		addrs []string
+		want  []Address // nil if no update is expected
+	}{
+		{addrs: nil, want: []Address{}},
+		{addrs: nil},
+		{addrs: []string{"b", "a", "b"}, want: []Address{"a:80", "b:80"}},
+		{addrs: []string{"a", "b"}},
+		{addrs: []string{"b", "a"}},
+		{addrs: []string{"a"}, want: []Address{"a:80"}},
+		{addrs: nil, want: []Address{}},
+	} {
+		w.plan.Handler(uint64(i), entries(tc.addrs...))
+
+		select {
+		case got := <-w.ch:
+			if tc.want == nil {
+				t.Errorf("step %d: unexpected update %v", i, got)
+			} else if !slices.Equal(got, tc.want) {
+				t.Errorf("step %d: addresses = %v, want %v", i, got, tc.want)
+			}
+			if len(got) > 0 {
+				got[0] = "modified by the reader"
+			}
+		default:
+			if tc.want != nil {
+				t.Errorf("step %d: no update, want %v", i, tc.want)
+			}
+		}
+	}
 }
